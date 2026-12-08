@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import { readAppStorage } from '../lib/appStorage';
+import { readAppStorage, readSavedRepositoryTabs, writeSavedRepositoryTabs } from '../lib/appStorage';
 import {
   BranchInfo,
   CommitDetail,
@@ -296,7 +296,15 @@ export const useApp = create<AppStore>((set, get) => ({
   async init() {
     const recent = (await unwrap(api.recentRepos()).catch(() => [])) as string[];
     set({ recentRepos: recent });
-    if (recent.length > 0) await get().openRepo(recent[0], { notifyOnSuccess: false });
+    const saved = readSavedRepositoryTabs();
+    const paths = saved?.paths ?? (recent.length > 0 ? [recent[0]] : []);
+    for (const repoPath of paths) await get().openRepo(repoPath, { notifyOnSuccess: false });
+    const restoredTabs = get().tabs;
+    const activePath = saved?.active && restoredTabs.some(tab => tab.path === saved.active)
+      ? saved.active
+      : restoredTabs.at(-1)?.path ?? null;
+    if (activePath && activePath !== get().activeTab) get().setActiveTab(activePath);
+    writeSavedRepositoryTabs(get().tabs, get().activeTab);
   },
 
   async openRepo(p, options) {
@@ -321,6 +329,7 @@ export const useApp = create<AppStore>((set, get) => ({
       const tabs = [...get().tabs.filter((t) => t.path !== repo.path), { path: repo.path, name: repo.name }];
       const reset = resetRepositoryView(false);
       set({ ...reset, tabs, activeTab: repo.path, homeOpen: false, playgroundOpen: false, openingRepoName: repo.name, isOpeningRepo: true });
+      writeSavedRepositoryTabs(tabs, repo.path);
       await get().refresh();
       if (request === openingRequest && options?.notifyOnSuccess !== false) {
         pendingNotification = { kind: 'success', message: `Opened ${repo.name}` };
@@ -368,9 +377,14 @@ export const useApp = create<AppStore>((set, get) => ({
     const tabs = get().tabs.filter((t) => t.path !== p);
     let activeTab = get().activeTab;
     if (activeTab === p) activeTab = tabs.length > 0 ? tabs[tabs.length - 1].path : null;
-    if (get().activeTab !== p) { set({ tabs }); return; }
+    if (get().activeTab !== p) {
+      set({ tabs });
+      writeSavedRepositoryTabs(tabs, get().activeTab);
+      return;
+    }
     set({ ...resetRepositoryView(), tabs, activeTab });
     api.setActiveRepo(activeTab);
+    writeSavedRepositoryTabs(tabs, activeTab);
     if (activeTab) {
       void get().refresh();
     } else {
@@ -389,8 +403,10 @@ export const useApp = create<AppStore>((set, get) => ({
 
   setActiveTab(p) {
     if (get().activeTab === p) { set({ homeOpen: !p, playgroundOpen: false }); return; }
+    const tabs = get().tabs;
     set({ ...resetRepositoryView(), activeTab: p, homeOpen: !p, playgroundOpen: false });
     api.setActiveRepo(p);
+    writeSavedRepositoryTabs(tabs, p);
     void get().refresh();
   },
 
@@ -426,7 +442,17 @@ export const useApp = create<AppStore>((set, get) => ({
         unwrap(api.getWorktrees()).catch(() => [])
       ]);
       if (epoch !== repositoryEpoch || request !== refreshRequest) return;
-      set({ status, log, branches, stashes, operationState, tags, remotes, submodules, worktrees });
+      const current = get();
+      const commitDetail = current.selectedCommit === WIP_HASH && current.commitDetail
+        ? {
+          ...current.commitDetail,
+          files: [
+            ...(status?.staged ?? []).map(file => ({ path: file.path, status: file.status })),
+            ...(status?.unstaged ?? []).map(file => ({ path: file.path, status: file.status }))
+          ]
+        }
+        : current.commitDetail;
+      set({ status, log, branches, stashes, operationState, tags, remotes, submodules, worktrees, commitDetail });
     } catch (err) {
       if (epoch !== repositoryEpoch || request !== refreshRequest) return;
       get().notify('error', String(err).replace('Error: ', ''));

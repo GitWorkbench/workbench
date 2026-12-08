@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import './setup';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { readAppStorage } from '../../src/renderer/lib/appStorage';
+import { readAppStorage, readSavedRepositoryTabs, writeSavedRepositoryTabs } from '../../src/renderer/lib/appStorage';
 
 beforeEach(() => { localStorage.clear(); });
 afterEach(() => { vi.unstubAllGlobals(); });
@@ -33,6 +33,36 @@ describe('Git Workbench browser storage', () => {
     expect(readAppStorage('settings:v1')).toBeUndefined();
     vi.stubGlobal('localStorage', undefined);
     expect(readAppStorage('settings:v1')).toBeUndefined();
+  });
+
+  it('reads and normalizes saved open tabs, including empty tabs and invalid selections', () => {
+    expect(readSavedRepositoryTabs()).toBeNull();
+    localStorage.setItem('git-workbench:open-repositories:v1', JSON.stringify({ paths: ['/a', '/b', '/a', '', 3], active: '/missing' }));
+    expect(readSavedRepositoryTabs()).toEqual({ paths: ['/a', '/b'], active: '/b' });
+    localStorage.setItem('git-workbench:open-repositories:v1', JSON.stringify({ paths: [], active: '/missing' }));
+    expect(readSavedRepositoryTabs()).toEqual({ paths: [], active: null });
+    localStorage.setItem('git-workbench:open-repositories:v1', JSON.stringify({ paths: ['/a'] }));
+    expect(readSavedRepositoryTabs()).toEqual({ paths: ['/a'], active: '/a' });
+    for (const value of ['{broken', 'null', '[]', '{}', JSON.stringify({ paths: 'not an array' })]) {
+      localStorage.setItem('git-workbench:open-repositories:v1', value);
+      expect(readSavedRepositoryTabs()).toBeNull();
+    }
+    localStorage.setItem('git-workbench:open-repositories:v1', JSON.stringify({ paths: ['/a', '/b'], active: '/a' }));
+    expect(readSavedRepositoryTabs()).toEqual({ paths: ['/a', '/b'], active: '/a' });
+  });
+
+  it('writes deduplicated, bounded tabs and tolerates unavailable storage', () => {
+    const tabs = Array.from({ length: 102 }, (_, index) => ({ path: `/repo-${index}` }));
+    writeSavedRepositoryTabs([...tabs, tabs[0]], '/repo-0');
+    expect(readSavedRepositoryTabs()).toEqual({ paths: tabs.slice(0, 100).map(tab => tab.path), active: '/repo-0' });
+    writeSavedRepositoryTabs([{ path: '/first' }, { path: '/last' }], '/missing');
+    expect(readSavedRepositoryTabs()).toEqual({ paths: ['/first', '/last'], active: '/last' });
+    writeSavedRepositoryTabs([{ path: '' }, { path: '/kept' }] as any, null);
+    expect(readSavedRepositoryTabs()).toEqual({ paths: ['/kept'], active: '/kept' });
+    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new Error('Quota'); });
+    expect(() => writeSavedRepositoryTabs([{ path: '/repo' }], '/repo')).not.toThrow();
+    vi.stubGlobal('localStorage', undefined);
+    expect(() => writeSavedRepositoryTabs([], null)).not.toThrow();
   });
 
   it('loads saved preferences through the real settings store', async () => {

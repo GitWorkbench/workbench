@@ -98,6 +98,46 @@ export function App() {
     };
   }, [init]);
 
+  // External editors do not go through the Git Workbench mutation actions.
+  // Poll only the local status, then refresh the full view when its file list
+  // or branch state changes. Keep an open working-tree diff live as it is saved.
+  useEffect(() => {
+    if (!activeTab) return;
+    let alive = true;
+    let inFlight = false;
+    const refreshLocalChanges = async () => {
+      if (!alive || inFlight || document.visibilityState === 'hidden') return;
+      const current = useApp.getState();
+      if (current.activeTab !== activeTab || current.playgroundOpen) return;
+      inFlight = true;
+      try {
+        const status = await api.getStatus();
+        if (!alive) return;
+        const latest = useApp.getState();
+        if (latest.activeTab !== activeTab) return;
+        if (JSON.stringify(status) !== JSON.stringify(latest.status)) await latest.refresh();
+        const refreshed = useApp.getState();
+        const diff = refreshed.openDiff;
+        if (refreshed.activeTab === activeTab && diff && diff.commitHash === null && !diff.compareCommits && diff.stashIndex === undefined) {
+          await refreshed.reloadCurrentDiff();
+        }
+      } catch {
+        // A background local refresh must not interrupt the user's workflow.
+      } finally {
+        inFlight = false;
+      }
+    };
+    const timer = setInterval(() => void refreshLocalChanges(), 1500);
+    window.addEventListener('focus', refreshLocalChanges);
+    document.addEventListener('visibilitychange', refreshLocalChanges);
+    return () => {
+      alive = false;
+      clearInterval(timer);
+      window.removeEventListener('focus', refreshLocalChanges);
+      document.removeEventListener('visibilitychange', refreshLocalChanges);
+    };
+  }, [activeTab]);
+
   // Show the guide on first launch, without covering an active workflow.
   useEffect(() => {
     if (!isReady || setupCompleted === false) return;

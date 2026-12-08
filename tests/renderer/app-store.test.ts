@@ -53,6 +53,30 @@ describe('repository opening and tab lifecycle', () => {
     mocks.api.recentRepos.mockRejectedValue(new Error('Missing recent list'));
     await state().init(); expect(state().recentRepos).toEqual([]);
   });
+  it('starts on Home when no saved tabs or recent repositories exist', async () => {
+    mocks.api.recentRepos.mockResolvedValue([]);
+    await state().init();
+    expect(mocks.api.openRepo).not.toHaveBeenCalled();
+    expect(state()).toMatchObject({ tabs: [], activeTab: null, recentRepos: [] });
+  });
+  it('restores all saved repository tabs and the previously selected repository', async () => {
+    localStorage.setItem('git-workbench:open-repositories:v1', JSON.stringify({ paths: ['/work/first', '/work/second', '/work/third'], active: '/work/second' }));
+    mocks.api.recentRepos.mockResolvedValue(['/work/third', '/work/second', '/work/first']);
+    await state().init();
+    expect(mocks.api.openRepo.mock.calls).toEqual([['/work/first'], ['/work/second'], ['/work/third']]);
+    expect(state().tabs.map(tab => tab.path)).toEqual(['/work/first', '/work/second', '/work/third']);
+    expect(state().activeTab).toBe('/work/second');
+    expect(JSON.parse(localStorage.getItem('git-workbench:open-repositories:v1')!)).toEqual({ paths: ['/work/first', '/work/second', '/work/third'], active: '/work/second' });
+    await vi.runAllTimersAsync();
+  });
+  it('keeps an intentionally empty tab set on Home instead of reopening recent repositories', async () => {
+    localStorage.setItem('git-workbench:open-repositories:v1', JSON.stringify({ paths: [], active: null }));
+    mocks.api.recentRepos.mockResolvedValue(['/work/recent']);
+    await state().init();
+    expect(mocks.api.openRepo).not.toHaveBeenCalled();
+    expect(state().tabs).toEqual([]);
+    expect(state().activeTab).toBeNull();
+  });
   it('opens a repository, resets old views and delays the success toast until opening animations end', async () => {
     useApp.setState({ selectedCommit: 'old', homeOpen: true, openDiff: { commitHash: 'old', filePath: 'x' } });
     await state().openRepo('/work/project');
@@ -108,8 +132,10 @@ describe('repository opening and tab lifecycle', () => {
   it('closes inactive and active tabs, reselects the last tab and clears views after closing the final tab', async () => {
     await state().openRepo('/a'); await state().openRepo('/b'); await state().openRepo('/c');
     state().closeTab('/a'); expect(state().tabs.map(t => t.path)).toEqual(['/b', '/c']); expect(state().activeTab).toBe('/c');
+    expect(JSON.parse(localStorage.getItem('git-workbench:open-repositories:v1')!)).toEqual({ paths: ['/b', '/c'], active: '/c' });
     state().closeTab('/c'); expect(state().activeTab).toBe('/b'); expect(mocks.api.setActiveRepo).toHaveBeenLastCalledWith('/b');
     state().closeTab('/b'); expect(state()).toMatchObject({ activeTab: null, tabs: [], status: null, log: null, remotes: [] });
+    expect(JSON.parse(localStorage.getItem('git-workbench:open-repositories:v1')!)).toEqual({ paths: [], active: null });
     expect(mocks.api.setActiveRepo).toHaveBeenLastCalledWith(null);
   });
   it('switches active tabs, returns Home and does not refresh an unchanged tab', async () => {
@@ -119,6 +145,12 @@ describe('repository opening and tab lifecycle', () => {
     state().openHome(); expect(state().homeOpen).toBe(true);
     state().setActiveTab(null as any); expect(state().homeOpen).toBe(true);
     state().setActiveTab(null as any); expect(state().homeOpen).toBe(true);
+  });
+  it('persists an active tab selection without changing tab order', async () => {
+    await state().openRepo('/a'); await state().openRepo('/b');
+    state().setActiveTab('/a');
+    expect(state().tabs.map(tab => tab.path)).toEqual(['/a', '/b']);
+    expect(JSON.parse(localStorage.getItem('git-workbench:open-repositories:v1')!)).toEqual({ paths: ['/a', '/b'], active: '/a' });
   });
 });
 
@@ -130,6 +162,16 @@ describe('repository refresh and pagination', () => {
     await state().refresh();
     expect(mocks.api.getLog).toHaveBeenCalledWith(300);
     expect(state()).toMatchObject({ status, log, operationState: null, tags: [], remotes: [], submodules: [], worktrees: [] });
+  });
+  it('refreshes the changed-file list in an already selected WIP detail', async () => {
+    const { WIP_HASH } = await import('../../src/renderer/store');
+    useApp.setState({ activeTab: '/repo', selectedCommit: WIP_HASH, commitDetail: { hash: WIP_HASH, files: [{ path: 'old.ts', status: 'modified' }] } as any });
+    mocks.api.getStatus.mockResolvedValueOnce({ ...status, staged: [{ path: 'new-staged.ts', status: 'added' }], unstaged: [{ path: 'new-worktree.ts', status: 'modified' }] });
+    await state().refresh();
+    expect(state().commitDetail?.files).toEqual([{ path: 'new-staged.ts', status: 'added' }, { path: 'new-worktree.ts', status: 'modified' }]);
+    mocks.api.getStatus.mockResolvedValueOnce(null);
+    await state().refresh();
+    expect(state().commitDetail?.files).toEqual([]);
   });
   it('reports required refresh failures but ignores responses from older repository epochs', async () => {
     useApp.setState({ activeTab: '/a' }); mocks.api.getStatus.mockRejectedValueOnce(new Error('Git unavailable'));

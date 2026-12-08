@@ -4,10 +4,10 @@ import React from 'react';
 import { act, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const mock = vi.hoisted(() => ({ app: {} as Record<string, any>, settings: {} as Record<string, any>, fetch: vi.fn(), setState: vi.fn(), setupGet: vi.fn(), setupComplete: vi.fn(), settingsSet: vi.fn() }));
+const mock = vi.hoisted(() => ({ app: {} as Record<string, any>, settings: {} as Record<string, any>, fetch: vi.fn(), getStatus: vi.fn(), setState: vi.fn(), setupGet: vi.fn(), setupComplete: vi.fn(), settingsSet: vi.fn() }));
 vi.mock('../../src/renderer/store', () => ({ useApp: Object.assign((select: (state: any) => any) => select(mock.app), { getState: () => mock.app, setState: mock.setState }) }));
 vi.mock('../../src/renderer/store/settings', () => ({ useSettings: Object.assign((select: (state: any) => any) => select(mock.settings), { getState: () => mock.settings, setState: mock.settingsSet }) }));
-vi.mock('../../src/renderer/lib/api', () => ({ api: { fetch: mock.fetch, getSetupComplete: mock.setupGet, completeSetup: mock.setupComplete } }));
+vi.mock('../../src/renderer/lib/api', () => ({ api: { fetch: mock.fetch, getStatus: mock.getStatus, getSetupComplete: mock.setupGet, completeSetup: mock.setupComplete } }));
 
 // App tests exercise orchestration. Each child has its own interaction suite.
 const children = [
@@ -38,12 +38,12 @@ beforeAll(async () => {
 beforeEach(() => {
   vi.useFakeTimers(); localStorage.clear();
   Object.keys(mock.app).forEach(key => delete mock.app[key]); Object.keys(mock.settings).forEach(key => delete mock.settings[key]);
-  Object.assign(mock.app, { activeTab: '/repo', homeOpen: false, usageGuideOpen: false, gitFlowModalOpen: false });
-  for (const name of ['init', 'openUsageGuide', 'closeUsageGuide', 'closeGitFlowModal', 'refresh', 'openHome', 'toggleCommandPalette', 'toggleTerminalDrawer', 'toggleSidebar', 'toggleShortcutsModal', 'closeCommandPalette', 'closeDiff']) mock.app[name] = vi.fn().mockResolvedValue(undefined);
+  Object.assign(mock.app, { activeTab: '/repo', homeOpen: false, usageGuideOpen: false, gitFlowModalOpen: false, playgroundOpen: false, status: null, openDiff: null });
+  for (const name of ['init', 'openUsageGuide', 'closeUsageGuide', 'closeGitFlowModal', 'refresh', 'reloadCurrentDiff', 'openHome', 'toggleCommandPalette', 'toggleTerminalDrawer', 'toggleSidebar', 'toggleShortcutsModal', 'closeCommandPalette', 'closeDiff']) mock.app[name] = vi.fn().mockResolvedValue(undefined);
   Object.assign(mock.settings, { setupCompleted: true, initializeAiSettings: vi.fn().mockResolvedValue(undefined), isSettingsOpen: false, autoFetch: false, autoFetchInterval: 60, closeSettings: vi.fn(), openSettings: vi.fn() });
   mock.setupGet.mockReset().mockResolvedValue(false); mock.setupComplete.mockReset().mockResolvedValue(undefined);
   mock.settingsSet.mockReset().mockImplementation(patch => Object.assign(mock.settings, patch));
-  mock.fetch.mockReset().mockResolvedValue({ ok: true }); mock.setState.mockReset().mockImplementation(patch => Object.assign(mock.app, patch));
+  mock.fetch.mockReset().mockResolvedValue({ ok: true }); mock.getStatus.mockReset().mockResolvedValue(null); mock.setState.mockReset().mockImplementation(patch => Object.assign(mock.app, patch));
 });
 afterEach(() => vi.clearAllTimers());
 const settle = () => act(async () => { await Promise.resolve(); });
@@ -167,6 +167,64 @@ describe('silent background fetching', () => {
   it('does not register background fetches in Home without a repo or when disabled', async () => {
     mock.app.activeTab = null; mock.settings.autoFetch = true; const first = render(<App />); await settle(); await advance(60000); fireEvent.focus(window); expect(mock.fetch).not.toHaveBeenCalled(); first.unmount();
     mock.app.activeTab = '/repo'; mock.settings.autoFetch = false; render(<App />); await settle(); await advance(60000); expect(mock.fetch).not.toHaveBeenCalled();
+  });
+});
+
+describe('local repository change refresh', () => {
+  it('refreshes changed status and reloads a working-tree diff without fetching remotes', async () => {
+    mock.app.status = { staged: [], unstaged: [] };
+    mock.app.openDiff = { commitHash: null, filePath: 'src/app.ts', worktree: true };
+    mock.getStatus.mockResolvedValue({ staged: [], unstaged: [{ path: 'src/app.ts', status: 'modified' }] });
+    render(<App />);
+    await advance(1500); await settle();
+    expect(mock.getStatus).toHaveBeenCalledOnce();
+    expect(mock.app.refresh).toHaveBeenCalledOnce();
+    expect(mock.app.reloadCurrentDiff).toHaveBeenCalledOnce();
+    expect(mock.fetch).not.toHaveBeenCalled();
+  });
+
+  it('does not refresh unchanged history, comparison, or stash diffs', async () => {
+    const sameStatus = { staged: [], unstaged: [] };
+    mock.app.status = sameStatus; mock.getStatus.mockResolvedValue(sameStatus);
+    render(<App />);
+    mock.app.openDiff = { commitHash: 'abc123', filePath: 'src/app.ts' };
+    fireEvent.focus(window); await settle();
+    mock.app.openDiff = { commitHash: null, filePath: 'src/app.ts', compareCommits: ['abc123', 'def456'] };
+    fireEvent.focus(window); await settle();
+    mock.app.openDiff = { commitHash: null, filePath: 'src/app.ts', stashIndex: 0 };
+    fireEvent.focus(window); await settle();
+    expect(mock.app.refresh).not.toHaveBeenCalled();
+    expect(mock.app.reloadCurrentDiff).not.toHaveBeenCalled();
+  });
+
+  it('skips hidden, stale, and Playground work, swallows local polling errors, and cleans up', async () => {
+    const { unmount } = render(<App />);
+    const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+    await advance(1500); expect(mock.getStatus).not.toHaveBeenCalled();
+    visibility.mockReturnValue('visible');
+    mock.app.playgroundOpen = true; fireEvent.focus(window); expect(mock.getStatus).not.toHaveBeenCalled();
+    mock.app.playgroundOpen = false; mock.app.activeTab = '/other'; fireEvent.focus(window); expect(mock.getStatus).not.toHaveBeenCalled();
+    mock.app.activeTab = '/repo'; mock.getStatus.mockRejectedValueOnce(new Error('Repository unavailable'));
+    fireEvent.focus(window); await settle();
+    expect(mock.app.refresh).not.toHaveBeenCalled();
+    unmount(); await advance(3000); expect(mock.getStatus).toHaveBeenCalledOnce();
+  });
+
+  it('deduplicates local reads and ignores a result after unmount or repository switch', async () => {
+    let finish!: (status: unknown) => void;
+    mock.getStatus.mockReturnValue(new Promise(resolve => { finish = resolve; }));
+    const view = render(<App />); fireEvent.focus(window); fireEvent.focus(window);
+    expect(mock.getStatus).toHaveBeenCalledOnce();
+    mock.app.activeTab = '/another-repo';
+    await act(async () => finish({ staged: [], unstaged: [{ path: 'external.txt', status: 'added' }] }));
+    expect(mock.app.refresh).not.toHaveBeenCalled();
+    view.unmount();
+
+    let finishUnmounted!: (status: unknown) => void;
+    mock.getStatus.mockReturnValueOnce(new Promise(resolve => { finishUnmounted = resolve; }));
+    const unmounted = render(<App />); fireEvent.focus(window); unmounted.unmount();
+    await act(async () => finishUnmounted({ staged: [], unstaged: [{ path: 'late.txt', status: 'added' }] }));
+    expect(mock.app.refresh).not.toHaveBeenCalled();
   });
 });
 
